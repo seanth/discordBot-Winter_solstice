@@ -115,6 +115,74 @@ class TrackVoting:
         track_key = (track_info['name'], track_info['album'])
         return self.track_scores.get(track_key, 0)
 
+class LevelFlags:
+    """
+    Records reports that a track/set is too quiet.
+
+    Every flag is appended to a CSV as its own row, including the playback
+    position at the time of the flag. Sets run ~2 hours, so knowing *where*
+    in the set people noticed the drop is more useful than a bare count.
+    """
+
+    # A user may flag the same track again after this many seconds,
+    # so separate quiet stretches within one long set can each be logged.
+    COOLDOWN_SECONDS = 300
+
+    FIELDS = ['timestamp', 'track_name', 'artist', 'album', 'position', 'flagged_by']
+
+    def __init__(self, csv_file='track_levels.csv'):
+        self.csv_file = csv_file
+        self.flag_counts = {}   # {(track_name, artist, album): count}
+        self.last_flag = {}     # {(user_id, track_key): datetime}
+
+        if Path(csv_file).exists():
+            with open(csv_file, 'r', newline='', encoding='utf-8') as f:
+                reader = csv.DictReader(f)
+                for row in reader:
+                    key = (row['track_name'], row['artist'], row['album'])
+                    self.flag_counts[key] = self.flag_counts.get(key, 0) + 1
+        else:
+            with open(csv_file, 'w', newline='', encoding='utf-8') as f:
+                csv.writer(f).writerow(self.FIELDS)
+
+    @staticmethod
+    def track_key(track_info: dict) -> tuple:
+        return (track_info['name'], track_info['artist'], track_info['album'])
+
+    def seconds_until_can_flag(self, user_id: int, track_info: dict) -> int:
+        """Return 0 if the user can flag now, else seconds remaining on cooldown"""
+        last = self.last_flag.get((user_id, self.track_key(track_info)))
+        if last is None:
+            return 0
+        elapsed = (datetime.now() - last).total_seconds()
+        return max(0, int(self.COOLDOWN_SECONDS - elapsed))
+
+    def add_flag(self, user_id: int, user_name: str, track_info: dict) -> int:
+        """Append a flag to the CSV and return the track's all-time flag count"""
+        key = self.track_key(track_info)
+        now = datetime.now()
+
+        position = track_info.get('position')
+        position_str = SolsticeMusicBot.format_duration(position) if position is not None else ''
+
+        with open(self.csv_file, 'a', newline='', encoding='utf-8') as f:
+            csv.writer(f).writerow([
+                now.isoformat(timespec='seconds'),
+                track_info['name'],
+                track_info['artist'],
+                track_info['album'],
+                position_str,
+                user_name,
+            ])
+
+        self.last_flag[(user_id, key)] = now
+        self.flag_counts[key] = self.flag_counts.get(key, 0) + 1
+        return self.flag_counts[key]
+
+    def get_flag_count(self, track_info: dict) -> int:
+        return self.flag_counts.get(self.track_key(track_info), 0)
+
+
 class Scoreboard:
     def __init__(self):
         self.cthulhu = 0
@@ -278,6 +346,7 @@ class SolsticeMusicBot(commands.Bot):
         print("  !likes - See likes for currently playing track")
         print("  !board - See top 10 most liked tracks")
         print("  !leaderboard 5 - See top 5 most liked tracks")
+        print("  !levels (or !quiet) - Flag the current track as too quiet")
         print("  !resetscore - Resets the scoreboard")
         print("  !help - Show all commands")
         print("\nPress Ctrl+C to stop")
@@ -372,6 +441,48 @@ scoreboard = Scoreboard()
 
 ### Initialize voting system
 voting = TrackVoting()
+
+### Initialize level (quiet track) flags
+levels = LevelFlags()
+
+@commands.command(name='levels', aliases=['quiet'])
+async def flag_levels(ctx):
+    """Flag the currently playing track as too quiet"""
+    track_info = bot.monitor.get_current_track()
+
+    if not track_info:
+        embed = discord.Embed(
+            title="Nothing Playing",
+            description="Can't flag levels when nothing is playing",
+            color=0x808080
+        )
+        await ctx.send(embed=embed)
+        return
+
+    wait = levels.seconds_until_can_flag(ctx.author.id, track_info)
+    if wait > 0:
+        embed = discord.Embed(
+            title="Already Flagged",
+            description=(f"You flagged **{track_info['name']}** recently. "
+                         f"You can flag it again in {bot.format_duration(wait)}."),
+            color=0x808080
+        )
+        await ctx.send(embed=embed)
+        return
+
+    total = levels.add_flag(ctx.author.id, str(ctx.author), track_info)
+
+    embed = discord.Embed(
+        title="🔉 Levels Flagged",
+        description=f"**{track_info['name']}** flagged as quiet",
+        color=0xF1C40F
+    )
+    embed.add_field(name="At", value=bot.format_duration(track_info['position']), inline=True)
+    embed.add_field(name="Times Flagged", value=str(total), inline=True)
+
+    await ctx.send(embed=embed)
+    print(f"🔉 Levels flagged by {ctx.author}: {track_info['name']} @ "
+          f"{bot.format_duration(track_info['position'])} (total {total})")
 
 @commands.command(name='like', aliases=['+'])
 async def like_track(ctx):
@@ -692,7 +803,9 @@ def main():
     bot.add_command(like_track)
     bot.add_command(show_current_likes)
     bot.add_command(show_leaderboard)
-    
+    # levels commands
+    bot.add_command(flag_levels)
+
     # Update track monitor interval if specified
     if auto_announce:
         bot.track_monitor.change_interval(seconds=args.interval)

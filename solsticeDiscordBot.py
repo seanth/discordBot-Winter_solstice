@@ -473,7 +473,7 @@ class SolsticeMusicBot(commands.Bot):
     
     def __init__(self, dj_name: str, announcement_channel_id: Optional[int], 
                  auto_announce: bool, poll_interval: int,
-                 wheel_chance: float = 0.1, wheel_chant: str = None):
+                 wheel_chance: float = 0.3, wheel_chant: str = None):
         intents = discord.Intents.default()
         intents.message_content = True
 
@@ -555,7 +555,7 @@ class SolsticeMusicBot(commands.Bot):
             return   # someone spun recently; don't pile on
         if random.random() >= self.wheel_chance:
             return
-        print("🎡 Auto-spinning the Wheel of Morality")
+        print("🎡 Wheel of Morality, turn-turn-turn, tell us the lesson that we should learn...")
         await spin_wheel(self.announcement_channel)
 
     async def on_command_error(self, ctx, error):
@@ -659,7 +659,7 @@ levels = LevelFlags()
 wheel = MoralWheel()
 
 ADMIN_ROLE = 'Salonniere'
-DEFAULT_WHEEL_CHANT = "🎡 The Wheel of Morality is spinning... what wisdom will the longest night reveal?"
+DEFAULT_WHEEL_CHANT = "🎡 Wheel of Morality, turn-turn-turn, tell us the lesson that we should learn..."
 WHEEL_CHANNEL_COOLDOWN_SECONDS = 60    # manual spins per channel (admins exempt)
 WHEEL_AUTO_QUIET_SECONDS = 15 * 60     # skip an auto-spin if anyone spun this recently
 RMMORAL_CONFIRM_SECONDS = 30

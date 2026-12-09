@@ -1,0 +1,712 @@
+#!/usr/bin/env python3
+"""
+Winter Solstice Host & Track Announcer - Interactive Bot Version
+Monitors Music.app and allows users to request track info via Discord commands
+"""
+
+import subprocess
+import asyncio
+import json
+import sys
+from datetime import datetime
+from typing import Optional, Dict
+import argparse
+import csv
+from pathlib import Path
+
+
+try:
+    import discord
+    from discord.ext import commands, tasks
+except ImportError:
+    print("Error: 'discord.py' library not found.")
+    print("Please install it with: pip install discord.py --break-system-packages")
+    sys.exit(1)
+
+class TrackVoting:
+    def __init__(self, csv_file='track_votes.csv'):
+        self.csv_file = csv_file
+        self.current_track_votes = {}  # {user_id: True}
+        self.current_track_info = None
+        self.track_scores = {}  # Load existing scores from CSV
+        
+        # Load existing scores or create new CSV
+        if Path(csv_file).exists():
+            with open(csv_file, 'r', newline='', encoding='utf-8') as f:
+                reader = csv.DictReader(f)
+                for row in reader:
+                    key = (row['track_name'], row['album'])
+                    self.track_scores[key] = int(row['score'])
+        else:
+            with open(csv_file, 'w', newline='', encoding='utf-8') as f:
+                writer = csv.writer(f)
+                writer.writerow(['track_name', 'album', 'score'])
+    
+    def can_vote(self, user_id: int) -> bool:
+        """Check if user can vote for current track"""
+        return user_id not in self.current_track_votes
+    
+    def add_vote(self, user_id: int, track_info: dict):
+        """Record a vote"""
+        # If track changed, reset votes for new track
+        track_key = (track_info['name'], track_info['album'])
+        if self.current_track_info != track_key:
+            self.current_track_votes = {}
+            self.current_track_info = track_key
+        
+        # Add vote
+        self.current_track_votes[user_id] = True
+        
+        # Update score in memory
+        if track_key not in self.track_scores:
+            self.track_scores[track_key] = 0
+        self.track_scores[track_key] += 1
+        
+        # Rewrite entire CSV with updated scores
+        self._save_scores()
+    
+    # def _save_scores(self):
+    #     """Save all scores to CSV"""
+    #     with open(self.csv_file, 'w', newline='', encoding='utf-8') as f:
+    #         writer = csv.writer(f)
+    #         writer.writerow(['track_name', 'album', 'score'])
+            
+    #         # Sort by score descending for easy viewing
+    #         def get_score(item):
+    #             """Extract score from track_scores item for sorting"""
+    #             key, score = item
+    #             return score
+
+    #         # Sort by score descending for easy viewing
+    #         for (track_name, album), score in sorted(
+    #             self.track_scores.items(), 
+    #             key=lambda x: x[1], 
+    #             reverse=True
+    #         ):
+    #             writer.writerow([track_name, album, score])
+
+    def _save_scores(self):
+        """Save all scores to CSV"""
+        with open(self.csv_file, 'w', newline='', encoding='utf-8') as f:
+            writer = csv.writer(f)
+            writer.writerow(['track_name', 'album', 'score'])
+            
+            # Convert to list of tuples for sorting
+            track_list = []
+            for (track_name, album), score in self.track_scores.items():
+                track_list.append((track_name, album, score))
+            
+            # Sort by score (highest first) - third element is the score
+            def get_vote_count(track_tuple):
+                return track_tuple[2]
+            
+            track_list.sort(reverse=True, key=get_vote_count)
+            
+            # Write sorted tracks
+            for track_name, album, score in track_list:
+                writer.writerow([track_name, album, score])
+    
+    def get_current_votes(self) -> int:
+        """Get vote count for current track"""
+        return len(self.current_track_votes)
+    
+    def get_track_total_score(self, track_info: dict) -> int:
+        """Get total score for a track across all time"""
+        track_key = (track_info['name'], track_info['album'])
+        return self.track_scores.get(track_key, 0)
+
+class Scoreboard:
+    def __init__(self):
+        self.cthulhu = 0
+        self.home_team = 0
+    
+    def add_cthulhu(self):
+        self.cthulhu += 1
+    
+    def add_home_team(self):
+        self.home_team += 1
+    
+    def get_scores(self):
+        return self.cthulhu, self.home_team
+
+class MusicAppMonitor:
+    """Monitors Music.app on macOS using AppleScript"""
+    
+    def __init__(self):
+        self.last_track_info = None
+        self.current_track_info = None
+        self.track_start_time = None
+    
+    def get_current_track(self) -> Optional[Dict[str, str]]:
+        """
+        Get currently playing track from Music.app
+        Returns dict with track info or None if nothing is playing
+        """
+        applescript = '''
+        tell application "Music"
+            if player state is playing then
+                set trackName to name of current track
+                set trackArtist to artist of current track
+                set trackAlbum to album of current track
+                set trackDuration to duration of current track
+                set playerPosition to player position
+                return trackName & "|" & trackArtist & "|" & trackAlbum & "|" & trackDuration & "|" & playerPosition
+            else
+                return "NOT_PLAYING"
+            end if
+        end tell
+        '''
+        
+        try:
+            result = subprocess.run(
+                ['osascript', '-e', applescript],
+                capture_output=True,
+                text=True,
+                timeout=5
+            )
+            
+            if result.returncode != 0:
+                return None
+            
+            output = result.stdout.strip()
+            
+            if output == "NOT_PLAYING":
+                return None
+            
+            # Parse the result
+            parts = output.split('|')
+            if len(parts) >= 5:
+                track_info = {
+                    'name': parts[0],
+                    'artist': parts[1],
+                    'album': parts[2],
+                    'duration': float(parts[3]),
+                    'position': float(parts[4])
+                }
+                
+                # Update current track and track start time
+                if self.current_track_info is None or \
+                   self.current_track_info['name'] != track_info['name']:
+                    self.track_start_time = datetime.now()
+                
+                self.current_track_info = track_info
+                return track_info
+            
+            return None
+            
+        except Exception as e:
+            print(f"Error getting current track: {e}")
+            return None
+    
+    def has_track_changed(self, current_track: Optional[Dict]) -> bool:
+        """Check if the track has changed since last announcement"""
+        # Compare only track identity (name, artist, album), not position/duration
+        if current_track is None and self.last_track_info is None:
+            return False
+        
+        if current_track is None or self.last_track_info is None:
+            self.last_track_info = current_track
+            return True
+        
+        # Compare track identity fields only
+        current_identity = (
+            current_track.get('name'),
+            current_track.get('artist'),
+            current_track.get('album')
+        )
+        last_identity = (
+            self.last_track_info.get('name'),
+            self.last_track_info.get('artist'),
+            self.last_track_info.get('album')
+        )
+        
+        if current_identity != last_identity:
+            self.last_track_info = current_track
+            return True
+        
+        return False
+    
+    def get_track_elapsed_time(self) -> str:
+        """Get how long the current track has been playing"""
+        if self.track_start_time:
+            elapsed = datetime.now() - self.track_start_time
+            minutes = int(elapsed.total_seconds() // 60)
+            seconds = int(elapsed.total_seconds() % 60)
+            return f"{minutes}:{seconds:02d}"
+        return "Unknown"
+
+
+class SolsticeMusicBot(commands.Bot):
+    """Discord bot for Winter Solstice music announcements"""
+    
+    def __init__(self, dj_name: str, announcement_channel_id: Optional[int], 
+                 auto_announce: bool, poll_interval: int):
+        intents = discord.Intents.default()
+        intents.message_content = True
+        
+        super().__init__(command_prefix='!', intents=intents)
+        
+        self.dj_name = dj_name
+        self.announcement_channel_id = announcement_channel_id
+        self.auto_announce = auto_announce
+        self.poll_interval = poll_interval
+        self.monitor = MusicAppMonitor()
+        self.announcement_channel = None
+        
+    async def setup_hook(self):
+        """Called when bot is starting up"""
+        if self.auto_announce:
+            self.track_monitor.start()
+    
+    async def on_ready(self):
+        """Called when bot is ready"""
+        print("=" * 60)
+        print(f"Bot logged in as {self.user}")
+        print(f"Bot Name: {self.dj_name}")
+        print(f"Auto-announce: {self.auto_announce}")
+        if self.auto_announce:
+            print(f"Poll interval: {self.poll_interval} seconds")
+        print("=" * 60)
+        print("\nAvailable commands:")
+        print("  !nowplaying (or !np) - Get current track info")
+        print("  !host - Get current host name")
+        print("  !solstice - Show welcome message")
+        print("  !score - Show the scoreboard")
+        print("  !cthulu - Give Cthulu a point(admin only)")
+        print("  !hometeam - Give the hometeam a point (admin only)")
+        print("  !resetscore - Resets the scoreboard")
+        print("  !likes - See likes for currently playing track")
+        print("  !board - See top 10 most liked tracks")
+        print("  !leaderboard 5 - See top 5 most liked tracks")
+        print("  !resetscore - Resets the scoreboard")
+        print("  !help - Show all commands")
+        print("\nPress Ctrl+C to stop")
+        print("=" * 60)
+        
+        # Get announcement channel if specified
+        if self.announcement_channel_id:
+            self.announcement_channel = self.get_channel(self.announcement_channel_id)
+            # if self.announcement_channel:
+            #     await self.send_session_start()
+    
+    @tasks.loop(seconds=5)
+    async def track_monitor(self):
+        """Background task that monitors for track changes"""
+        try:
+            current_track = self.monitor.get_current_track()
+            
+            if current_track and self.monitor.has_track_changed(current_track):
+                await self.announce_track(current_track)
+        except Exception as e:
+            print(f"Error in track monitor: {e}")
+    
+    @track_monitor.before_loop
+    async def before_track_monitor(self):
+        """Wait until bot is ready before starting monitor"""
+        await self.wait_until_ready()
+    
+    async def announce_track(self, track_info: Dict[str, str]):
+        """Announce a track change to the announcement channel"""
+        if not self.announcement_channel:
+            return
+        
+        embed = discord.Embed(
+            title="🎵 Now Playing",
+            description=f"**{track_info['name']}**",
+            color=0x35c9ff,
+            #timestamp=datetime.utcnow()
+        )
+        
+        embed.add_field(name="Artist", value=track_info['artist'], inline=True)
+        embed.add_field(name="Album", value=track_info['album'], inline=True)
+        
+        # Add duration if available
+        if 'duration' in track_info:
+            duration_str = self.format_duration(track_info['duration'])
+            embed.add_field(name="Duration", value=duration_str, inline=True)
+        
+        # embed.set_footer(text=f"{self.dj_name}")
+        
+        try:
+            await self.announcement_channel.send(embed=embed)
+            print(f"✓ Announced: {track_info['name']} - {track_info['artist']}")
+        except Exception as e:
+            print(f"✗ Error announcing track: {e}")
+    
+    # async def send_session_start(self):
+    #     """Send session start message"""
+    #     if not self.announcement_channel:
+    #         return
+        
+    #     embed = discord.Embed(
+    #         title="Winter Solstice Stream Started",
+    #         description=f"{self.dj_name} is now live!",
+    #         color=0x35c9ff,
+    #         timestamp=datetime.utcnow()
+    #     )
+        
+    #     embed.add_field(
+    #         name="Commands",
+    #         value="Use `!nowplaying` or `!np` to see what's currently playing",
+    #         inline=False
+    #     )
+        
+    #     try:
+    #         await self.announcement_channel.send(embed=embed)
+    #     except Exception as e:
+    #         print(f"✗ Error sending session start: {e}")
+    
+    @staticmethod
+    def format_duration(seconds: float) -> str:
+        """Format duration in seconds to MM:SS"""
+        minutes = int(seconds // 60)
+        secs = int(seconds % 60)
+        return f"{minutes}:{secs:02d}"
+
+
+### Create bot instance (will be initialized in main())
+bot = None
+
+### Initialize scoreboard
+scoreboard = Scoreboard()
+
+### Initialize voting system
+voting = TrackVoting()
+
+@commands.command(name='like', aliases=['+'])
+async def like_track(ctx):
+    """Vote for the currently playing track"""
+    track_info = bot.monitor.get_current_track()
+    
+    if not track_info:
+        embed = discord.Embed(
+            title="Nothing Playing",
+            description="Can't vote when nothing is playing",
+            color=0x808080
+        )
+        await ctx.send(embed=embed)
+        return
+
+    # Check if track changed and reset votes if needed
+    current_track = (track_info['name'], track_info['album'])
+    if voting.current_track_info != current_track:
+        voting.current_track_votes = {}
+        voting.current_track_info = current_track
+    
+    # Check if user already voted
+    if not voting.can_vote(ctx.author.id):
+        embed = discord.Embed(
+            title="Already Voted",
+            description=f"You've already liked **{track_info['name']}**",
+            color=0x808080
+        )
+        await ctx.send(embed=embed)
+        return
+    
+    # Add vote
+    #voting.add_vote(ctx.author.id, ctx.author.name, track_info)
+    voting.add_vote(ctx.author.id, track_info)
+    vote_count = voting.get_current_votes()
+    
+    embed = discord.Embed(
+        title="+++Set Liked+++",
+        description=f"**{track_info['name']}** by {track_info['artist']}",
+        color=0xFF1493
+    )
+    embed.add_field(name="Total Likes", value=str(vote_count), inline=True)
+    
+    await ctx.send(embed=embed)
+
+@commands.command(name='total+', aliases=['t+', 'tl'])
+async def show_current_likes(ctx):
+    """Show how many likes the current track has"""
+    track_info = bot.monitor.get_current_track()
+    
+    if not track_info:
+        embed = discord.Embed(
+            title="Nothing Playing",
+            description="Nothing is currently playing",
+            color=0x808080
+        )
+        await ctx.send(embed=embed)
+        return
+    
+    current_votes = voting.get_current_votes()
+    total_score = voting.get_track_total_score(track_info)
+    
+    embed = discord.Embed(
+        title="+++Set Likes+++",
+        description=f"**{track_info['name']}**\n{track_info['artist']}",
+        color=0xFF1493
+    )
+    embed.add_field(name="This Session", value=str(current_votes), inline=True)
+    embed.add_field(name="All Time", value=str(total_score), inline=True)
+    
+    await ctx.send(embed=embed)
+
+@commands.command(name='board')
+async def show_leaderboard(ctx, limit: int = 10):
+    """Show the most liked tracks (default: top 10)"""
+    if not voting.track_scores:
+        embed = discord.Embed(
+            title="Track Likes",
+            description="No tracks have been liked yet",
+            color=0x808080
+        )
+        await ctx.send(embed=embed)
+        return
+    
+    # Get sorted tracks (already sorted in track_scores via _save_scores)
+    sorted_tracks = sorted(
+        voting.track_scores.items(),
+        key=lambda x: x[1],
+        reverse=True
+    )
+    
+    # Limit to top N
+    top_tracks = sorted_tracks[:limit]
+    
+    # Build the leaderboard
+    leaderboard_text = ""
+    for i, ((track_name, album), score) in enumerate(top_tracks, 1):
+        leaderboard_text += f"{i}. **{track_name}**  —  _{album}_ — {score} ❤️\n\n"
+    
+    embed = discord.Embed(
+        title=f"Top {len(top_tracks)} Liked Sets",
+        description=leaderboard_text or "No sets liked yet",
+        color=0xFF1493
+    )
+    embed.set_footer(text=f"Total tracks with likes: {len(voting.track_scores)}")
+    
+    await ctx.send(embed=embed)
+
+@commands.command(name='nowplaying', aliases=['np'])
+async def now_playing(ctx):
+    """Get information about the currently playing track"""
+    track_info = bot.monitor.get_current_track()
+    
+    if not track_info:
+        embed = discord.Embed(
+            title="Nothing Playing",
+            description="No track is currently playing or none can be detected",
+            color=0x35c9ff
+        )
+        await ctx.send(embed=embed)
+        return
+    
+    embed = discord.Embed(
+        title="🎵 Currently Playing",
+        description=f"**{track_info['name']}**",
+        color=0x35c9ff,
+        #timestamp=datetime.utcnow()
+    )
+    
+    embed.add_field(name="Artist", value=track_info['artist'], inline=True)
+    embed.add_field(name="Album", value=track_info['album'], inline=True)
+    
+    # Add duration info
+    if 'duration' in track_info:
+        duration_str = bot.format_duration(track_info['duration'])
+        position_str = bot.format_duration(track_info['position'])
+        embed.add_field(
+            name="Progress", 
+            value=f"{position_str} / {duration_str}", 
+            inline=True
+        )
+    
+    # Add elapsed time since track started
+    # elapsed = bot.monitor.get_track_elapsed_time()
+    # embed.add_field(name="Playing For", value=elapsed, inline=True)
+    
+    # embed.set_footer(text=f"{bot.dj_name}")
+    
+    await ctx.send(embed=embed)
+
+
+@commands.command(name='host')
+async def current_dj(ctx):
+    """Get the current host name"""
+    track_info = bot.monitor.get_current_track()
+    # embed = discord.Embed(
+    #     title="🎧 Current host",
+    #     description=f"**{bot.dj_name}**",
+    #     color=0x9B59B6
+    # )
+    if not track_info:
+        embed = discord.Embed(
+            title="🎧 Current Host",
+            description="No track currently playing",
+            color=0x35c9ff
+        )
+    else:
+        embed = discord.Embed(
+            title="🎧 Current Host",
+            description=f"**{track_info['artist']}**",
+            color=0x35c9ff
+        )
+    
+    await ctx.send(embed=embed)
+
+
+@commands.command(name='solstice', aliases=['ktfl'])
+async def keep_fires_lit(ctx):
+    """Solstice greeting"""
+    embed = discord.Embed(
+        title="Keeping the fires lit on the longest night.",
+        description="'This is what it is to be human: to see the essential existential futility of all action, all striving -- and to act, to strive.'\n -Spider Robinson, 'Stardance'",
+        color=0x35c9ff
+    )
+    await ctx.send(embed=embed)
+
+###Scoreboard commands
+# Admin-only commands using role check
+@commands.command(name='cthulhu', aliases=['cthulu'])
+@commands.has_role('Salonniere')  #(admin only)
+async def add_cthulhu_point(ctx):
+    """Award a point to Cthulhu for a mess-up"""
+    scoreboard.add_cthulhu()
+    cthulhu, home = scoreboard.get_scores()
+    
+    embed = discord.Embed(
+        title="🐙",
+        description="Why can't we have nice things?",
+        color=0x1a0033
+    )
+    embed.add_field(name="Cthulhu", value=str(cthulhu), inline=True)
+    embed.add_field(name="Home Team", value=str(home), inline=True)
+    
+    await ctx.send(embed=embed)
+
+@commands.command(name='hometeam')
+@commands.has_role('Salonniere')  #(admin only)
+async def add_home_team_point(ctx):
+    """Award a point to the Home Team for smooth sailing"""
+    scoreboard.add_home_team()
+    cthulhu, home = scoreboard.get_scores()
+    
+    embed = discord.Embed(
+        title="🔥",
+        description="Let's go.",
+        color=0xFF6B35
+    )
+    embed.add_field(name="Cthulhu", value=str(cthulhu), inline=True)
+    embed.add_field(name="Home Team", value=str(home), inline=True)
+    
+    await ctx.send(embed=embed)
+
+# Public command - anyone can check the score
+@commands.command(name='score')
+async def show_score(ctx):
+    """Show the current scoreboard"""
+    cthulhu, home = scoreboard.get_scores()
+    
+    embed = discord.Embed(
+        title="Winter Solstice Scoreboard",
+        description="Cthulhu vs. The Home Team",
+        color=0x9B59B6
+    )
+    embed.add_field(name="Cthulhu (🐙)", value=str(cthulhu), inline=True)
+    embed.add_field(name="Home Team (🔥)", value=str(home), inline=True)
+    
+    # Add a fun winner indicator
+    if cthulhu > home:
+        embed.set_footer(text="The darkness spreads... 🐙")
+    elif home > cthulhu:
+        embed.set_footer(text="Keeping the fires lit... 🔥")
+    else:
+        embed.set_footer(text="Perfectly balanced... ⚖️")
+    
+    await ctx.send(embed=embed)
+
+# Optional: Reset command (admin only)
+@commands.command(name='resetscore')
+@commands.has_role('Salonniere')
+async def reset_score(ctx):
+    """Reset the scoreboard"""
+    scoreboard.cthulhu = 0
+    scoreboard.home_team = 0
+    
+    embed = discord.Embed(
+        title="Scoreboard Reset",
+        description="The slate is clean",
+        color=0x808080
+    )
+    await ctx.send(embed=embed)
+
+
+
+def main():
+    global bot
+    
+    parser = argparse.ArgumentParser(
+        description='Interactive Discord bot for Winter Solstice music announcements'
+    )
+    parser.add_argument(
+        '--token',
+        required=True,
+        help='Discord bot token'
+    )
+    parser.add_argument(
+        '--dj-name',
+        default='DJ',
+        help='DJ/Host name for announcements (default: DJ)'
+    )
+    parser.add_argument(
+        '--channel-id',
+        type=int,
+        help='Channel ID for auto-announcements (optional)'
+    )
+    parser.add_argument(
+        '--no-auto-announce',
+        action='store_true',
+        help='Disable automatic track announcements (commands only)'
+    )
+    parser.add_argument(
+        '--interval',
+        type=int,
+        default=5,
+        help='Polling interval in seconds for auto-announce (default: 5)'
+    )
+    
+    args = parser.parse_args()
+    
+    # Create bot instance
+    auto_announce = not args.no_auto_announce and args.channel_id is not None
+    bot = SolsticeMusicBot(
+        dj_name=args.dj_name,
+        announcement_channel_id=args.channel_id,
+        auto_announce=auto_announce,
+        poll_interval=args.interval
+    )
+    
+    # Add commands to bot
+    bot.add_command(now_playing)
+    bot.add_command(current_dj)
+    bot.add_command(keep_fires_lit)
+    # scoreboard commands
+    bot.add_command(add_cthulhu_point)
+    bot.add_command(add_home_team_point)
+    bot.add_command(show_score)
+    bot.add_command(reset_score)
+    # voting commands
+    bot.add_command(like_track)
+    bot.add_command(show_current_likes)
+    bot.add_command(show_leaderboard)
+    
+    # Update track monitor interval if specified
+    if auto_announce:
+        bot.track_monitor.change_interval(seconds=args.interval)
+    
+    # Run the bot
+    try:
+        bot.run(args.token)
+    except KeyboardInterrupt:
+        print("\n\nStopping bot. Daisy, Daisy / Give me your answer, do....")
+        sys.exit(0)
+    except discord.errors.LoginFailure:
+        print("\n✗ Error: Invalid bot token")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

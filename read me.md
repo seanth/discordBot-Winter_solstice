@@ -26,6 +26,11 @@ There are a number of commands that authorized Discord users can use. Options:
   !like       		Vote for the currently playing track
   !total+     		Show how many likes the current track has
   
+==Audio levels: flag sets that are too quiet so they can be fixed later==
+  !levels, !quiet	Flag the current track as quiet. Logged to track_levels.csv
+              		with time, track, artist, album, playback position, and who flagged it.
+              		Each user can re-flag the same track after 5 minutes.
+
 ==Scoreboard options: keep track of whether things go smoothly or whether the forces of chaos leave their mark==
   !score      		Show the current scoreboard
   !cthulhu    		Award a point to Cthulhu for a mess-up

@@ -12,6 +12,9 @@ from datetime import datetime
 from typing import Optional, Dict
 import argparse
 import csv
+import random
+import re
+import traceback
 from pathlib import Path
 
 
@@ -183,6 +186,167 @@ class LevelFlags:
         return self.flag_counts.get(self.track_key(track_info), 0)
 
 
+class MoralWheel:
+    """
+    Wheel of Morality: a plain-text list of morals, one per line.
+
+    A moral's number is its line number in morals.txt. Blank lines and lines
+    starting with '#' are skipped but still counted, so numbers never shift.
+    Removing a moral comments its line out instead of deleting it, which keeps
+    the numbering stable and leaves a record in the file.
+
+    Adds and removals are also logged to moral_log.csv.
+    """
+
+    MAX_LENGTH = 300
+    LOG_FIELDS = ['timestamp', 'action', 'number', 'text', 'user']
+
+    def __init__(self, morals_file='morals.txt', log_file='moral_log.csv'):
+        self.morals_file = Path(morals_file)
+        self.log_file = Path(log_file)
+        self.lines = []          # raw lines; index 0 is moral #1
+        self._mtime = None
+        self.drawn = set()       # numbers already drawn this round
+        self.last_drawn = None
+        self.last_spin_time = None
+
+        if not self.morals_file.exists():
+            self.morals_file.write_text('', encoding='utf-8')
+        if not self.log_file.exists():
+            with open(self.log_file, 'w', newline='', encoding='utf-8') as f:
+                csv.writer(f).writerow(self.LOG_FIELDS)
+
+        self._refresh(force=True)
+
+    # ---------- file handling ----------
+
+    def _refresh(self, force=False):
+        """Reload morals.txt if it changed on disk (e.g. hand-edited)"""
+        mtime = self.morals_file.stat().st_mtime_ns
+        if force or mtime != self._mtime:
+            self.lines = self.morals_file.read_text(encoding='utf-8-sig').splitlines()
+            self._mtime = mtime
+
+    def _write_all(self):
+        """Rewrite morals.txt safely (write temp file, then swap it in)"""
+        tmp = self.morals_file.with_suffix('.tmp')
+        tmp.write_text('\n'.join(self.lines) + '\n', encoding='utf-8')
+        tmp.replace(self.morals_file)
+        self._refresh(force=True)
+
+    def _log(self, action: str, number: int, text: str, user: str):
+        with open(self.log_file, 'a', newline='', encoding='utf-8') as f:
+            csv.writer(f).writerow([
+                datetime.now().isoformat(timespec='seconds'), action, number, text, user
+            ])
+
+    # ---------- lookups ----------
+
+    @staticmethod
+    def _is_active(line: str) -> bool:
+        stripped = line.strip()
+        return bool(stripped) and not stripped.startswith('#')
+
+    def active_numbers(self) -> list:
+        self._refresh()
+        return [i + 1 for i, line in enumerate(self.lines) if self._is_active(line)]
+
+    def status(self, number: int) -> str:
+        """'active', 'removed', 'blank', or 'missing'"""
+        self._refresh()
+        if number < 1 or number > len(self.lines):
+            return 'missing'
+        line = self.lines[number - 1].strip()
+        if not line:
+            return 'blank'
+        if line.startswith('#'):
+            return 'removed'
+        return 'active'
+
+    def get(self, number: int) -> Optional[str]:
+        if self.status(number) != 'active':
+            return None
+        return self.lines[number - 1].strip()
+
+    # ---------- actions ----------
+
+    def draw(self) -> Optional[tuple]:
+        """
+        Pick a moral. Every live moral comes up once before any repeats;
+        new morals join the current round. Returns (number, text) or None.
+        """
+        active = set(self.active_numbers())
+        if not active:
+            return None
+
+        remaining = active - self.drawn
+        if not remaining:
+            # New round. Avoid repeating the moral that was just shown.
+            self.drawn.clear()
+            remaining = set(active)
+            if len(remaining) > 1:
+                remaining.discard(self.last_drawn)
+
+        number = random.choice(sorted(remaining))
+        self.drawn.add(number)
+        self.last_drawn = number
+        self.last_spin_time = datetime.now()
+        return number, self.lines[number - 1].strip()
+
+    def spun_within(self, seconds: int) -> bool:
+        if self.last_spin_time is None:
+            return False
+        return (datetime.now() - self.last_spin_time).total_seconds() < seconds
+
+    def add(self, text: str, user: str) -> int:
+        """Add a moral and return its number. Raises ValueError with a user-facing reason."""
+        text = ' '.join(text.split())   # collapse newlines/extra spaces into one line
+        if not text:
+            raise ValueError("A moral needs some text.")
+        if text.startswith('#'):
+            raise ValueError("Morals can't start with `#` (that marks removed lines).")
+        if len(text) > self.MAX_LENGTH:
+            raise ValueError(f"That's {len(text)} characters. Keep morals under {self.MAX_LENGTH}.")
+
+        active = self.active_numbers()   # also refreshes from disk
+        for n in active:
+            if self.lines[n - 1].strip().casefold() == text.casefold():
+                raise ValueError(f"That moral is already on the wheel as #{n}.")
+
+        self.lines.append(text)
+        self._write_all()
+        number = len(self.lines)
+        self._log('add', number, text, user)
+        return number
+
+    def remove(self, number: int, user: str, expected_text: Optional[str] = None) -> str:
+        """
+        Comment out a moral. If expected_text is given, refuse when the line
+        no longer matches (the file changed between the echo and the confirm).
+        Returns the removed text. Raises ValueError with a user-facing reason.
+        """
+        text = self.get(number)
+        if text is None:
+            raise ValueError(self.describe_unavailable(number))
+        if expected_text is not None and text != expected_text:
+            raise ValueError(f"Moral #{number} changed before you confirmed. Nothing was removed.")
+
+        date = datetime.now().strftime('%Y-%m-%d')
+        self.lines[number - 1] = f"# removed by {user} {date}: {text}"
+        self._write_all()
+        self.drawn.discard(number)
+        self._log('remove', number, text, user)
+        return text
+
+    def describe_unavailable(self, number: int) -> str:
+        state = self.status(number)
+        if state == 'removed':
+            return f"Moral #{number} has already been removed."
+        if state == 'blank':
+            return f"Line #{number} is blank, so there's no moral to remove."
+        return f"There is no moral #{number}."
+
+
 class Scoreboard:
     def __init__(self):
         self.cthulhu = 0
@@ -308,19 +472,24 @@ class SolsticeMusicBot(commands.Bot):
     """Discord bot for Winter Solstice music announcements"""
     
     def __init__(self, dj_name: str, announcement_channel_id: Optional[int], 
-                 auto_announce: bool, poll_interval: int):
+                 auto_announce: bool, poll_interval: int,
+                 wheel_chance: float = 0.3, wheel_chant: str = None):
         intents = discord.Intents.default()
         intents.message_content = True
-        
+
         super().__init__(command_prefix='!', intents=intents)
-        
+
         self.dj_name = dj_name
         self.announcement_channel_id = announcement_channel_id
         self.auto_announce = auto_announce
         self.poll_interval = poll_interval
         self.monitor = MusicAppMonitor()
         self.announcement_channel = None
-        
+        # Wheel of Morality
+        self.wheel_chance = wheel_chance
+        self.wheel_chant = wheel_chant or DEFAULT_WHEEL_CHANT
+        self.seen_first_track = False   # no auto-spin for the track playing at startup
+
     async def setup_hook(self):
         """Called when bot is starting up"""
         if self.auto_announce:
@@ -334,6 +503,8 @@ class SolsticeMusicBot(commands.Bot):
         print(f"Auto-announce: {self.auto_announce}")
         if self.auto_announce:
             print(f"Poll interval: {self.poll_interval} seconds")
+            print(f"Wheel auto-spin chance per set change: {self.wheel_chance:.0%}")
+        print(f"Morals on the wheel: {len(wheel.active_numbers())}")
         print("=" * 60)
         print("\nAvailable commands:")
         print("  !nowplaying (or !np) - Get current track info")
@@ -347,6 +518,9 @@ class SolsticeMusicBot(commands.Bot):
         print("  !board - See top 10 most liked tracks")
         print("  !leaderboard 5 - See top 5 most liked tracks")
         print("  !levels (or !quiet) - Flag the current track as too quiet")
+        print("  !wheel (or !spin, !morality) - Spin the Wheel of Morality")
+        print("  !addmoral <text> - Add a moral to the wheel")
+        print("  !rmmoral <number> - Remove a moral (admin only)")
         print("  !resetscore - Resets the scoreboard")
         print("  !help - Show all commands")
         print("\nPress Ctrl+C to stop")
@@ -365,9 +539,45 @@ class SolsticeMusicBot(commands.Bot):
             current_track = self.monitor.get_current_track()
             
             if current_track and self.monitor.has_track_changed(current_track):
+                if self.seen_first_track:
+                    # A real set change, not just the bot starting up mid-set
+                    await self.maybe_auto_spin()
+                self.seen_first_track = True
                 await self.announce_track(current_track)
         except Exception as e:
             print(f"Error in track monitor: {e}")
+
+    async def maybe_auto_spin(self):
+        """Occasionally spin the Wheel of Morality between sets"""
+        if not self.announcement_channel or self.wheel_chance <= 0:
+            return
+        if wheel.spun_within(WHEEL_AUTO_QUIET_SECONDS):
+            return   # someone spun recently; don't pile on
+        if random.random() >= self.wheel_chance:
+            return
+        print("🎡 Wheel of Morality, turn-turn-turn, tell us the lesson that we should learn...")
+        await spin_wheel(self.announcement_channel)
+
+    async def on_command_error(self, ctx, error):
+        """Reply to common command errors instead of failing silently"""
+        if isinstance(error, commands.CommandNotFound):
+            return
+        if isinstance(error, commands.MissingRole):
+            await ctx.send(f"Only {error.missing_role}s can use `!{ctx.command.name}`.")
+            return
+        if isinstance(error, commands.NoPrivateMessage):
+            await ctx.send("That command only works in the server, not in DMs.")
+            return
+        if isinstance(error, commands.CommandOnCooldown):
+            await ctx.send(f"Slow down. Try `!{ctx.command.name}` again in {int(error.retry_after) + 1}s.")
+            return
+        if isinstance(error, (commands.MissingRequiredArgument, commands.BadArgument)):
+            usage = f"!{ctx.command.name} {ctx.command.signature}".strip()
+            await ctx.send(f"Usage: `{usage}`")
+            return
+        # Anything else: print the full traceback like discord.py does by default
+        print(f"Error in command !{ctx.command}:", file=sys.stderr)
+        traceback.print_exception(type(error), error, error.__traceback__, file=sys.stderr)
     
     @track_monitor.before_loop
     async def before_track_monitor(self):
@@ -444,6 +654,113 @@ voting = TrackVoting()
 
 ### Initialize level (quiet track) flags
 levels = LevelFlags()
+
+### Wheel of Morality
+wheel = MoralWheel()
+
+ADMIN_ROLE = 'Salonniere'
+DEFAULT_WHEEL_CHANT = "🎡 Wheel of Morality, turn-turn-turn, tell us the lesson that we should learn..."
+WHEEL_CHANNEL_COOLDOWN_SECONDS = 60    # manual spins per channel (admins exempt)
+WHEEL_AUTO_QUIET_SECONDS = 15 * 60     # skip an auto-spin if anyone spun this recently
+RMMORAL_CONFIRM_SECONDS = 30
+NO_MENTIONS = discord.AllowedMentions.none()   # morals can never ping anyone
+
+_last_channel_spin = {}   # {channel_id: datetime}
+
+
+def is_admin(member) -> bool:
+    return any(getattr(role, 'name', None) == ADMIN_ROLE for role in getattr(member, 'roles', []))
+
+
+async def spin_wheel(channel):
+    """Post the chant, build a little suspense, then reveal a moral"""
+    drawn = wheel.draw()
+    if drawn is None:
+        await channel.send(
+            "🎡 The Wheel of Morality is empty. Add the first lesson with `!addmoral <text>`.",
+            allowed_mentions=NO_MENTIONS
+        )
+        return
+    number, text = drawn
+
+    chant = bot.wheel_chant
+    message = await channel.send(chant, allowed_mentions=NO_MENTIONS)
+    await asyncio.sleep(2)
+    await message.edit(content=f"{chant}\n\n🎡 *click... click... click...*", allowed_mentions=NO_MENTIONS)
+    await asyncio.sleep(2)
+    await message.edit(content=f"{chant}\n\n**(#{number})** {text}", allowed_mentions=NO_MENTIONS)
+    print(f"🎡 Wheel landed on #{number}: {text}")
+
+
+@commands.command(name='wheel', aliases=['spin', 'morality'])
+async def wheel_command(ctx):
+    """Spin the Wheel of Morality"""
+    channel_id = ctx.channel.id
+    last = _last_channel_spin.get(channel_id)
+    if last and not is_admin(ctx.author):
+        wait = WHEEL_CHANNEL_COOLDOWN_SECONDS - (datetime.now() - last).total_seconds()
+        if wait > 0:
+            await ctx.send(f"The wheel is still settling. Try again in {int(wait) + 1}s.")
+            return
+    _last_channel_spin[channel_id] = datetime.now()
+    await spin_wheel(ctx.channel)
+
+
+@commands.command(name='addmoral')
+@commands.cooldown(1, 30, commands.BucketType.user)
+async def add_moral(ctx, *, text: str):
+    """Add a moral to the Wheel of Morality"""
+    try:
+        number = wheel.add(text, str(ctx.author))
+    except ValueError as reason:
+        ctx.command.reset_cooldown(ctx)   # a rejected moral shouldn't cost a cooldown
+        await ctx.send(str(reason), allowed_mentions=NO_MENTIONS)
+        return
+    await ctx.send(f"🎡 Added to the wheel as **#{number}**.")
+    print(f"🎡 Moral #{number} added by {ctx.author}")
+
+
+@commands.command(name='rmmoral')
+@commands.guild_only()
+@commands.has_role(ADMIN_ROLE)
+async def remove_moral(ctx, number: str):
+    """Remove a moral from the wheel by its number (admin only)"""
+    match = re.fullmatch(r'#?(\d+)', number.strip())
+    if not match:
+        await ctx.send("Usage: `!rmmoral <number>`, e.g. `!rmmoral 3` or `!rmmoral #3`")
+        return
+    n = int(match.group(1))
+
+    text = wheel.get(n)
+    if text is None:
+        await ctx.send(wheel.describe_unavailable(n))
+        return
+
+    prompt = await ctx.send(
+        f"Remove this moral? React with ✅ within {RMMORAL_CONFIRM_SECONDS}s to confirm.\n"
+        f"**(#{n})** {text}",
+        allowed_mentions=NO_MENTIONS
+    )
+    await prompt.add_reaction('✅')
+
+    def confirmed(reaction, user):
+        return (user.id == ctx.author.id
+                and reaction.message.id == prompt.id
+                and str(reaction.emoji) == '✅')
+
+    try:
+        await bot.wait_for('reaction_add', timeout=RMMORAL_CONFIRM_SECONDS, check=confirmed)
+    except asyncio.TimeoutError:
+        await ctx.send(f"No confirmation. Moral #{n} was not removed.")
+        return
+
+    try:
+        wheel.remove(n, str(ctx.author), expected_text=text)
+    except ValueError as reason:
+        await ctx.send(str(reason))
+        return
+    await ctx.send(f"Moral #{n} removed. The line stays in morals.txt, commented out.")
+    print(f"🎡 Moral #{n} removed by {ctx.author}")
 
 @commands.command(name='levels', aliases=['quiet'])
 async def flag_levels(ctx):
@@ -779,15 +1096,31 @@ def main():
         help='Polling interval in seconds for auto-announce (default: 5)'
     )
     
+    parser.add_argument(
+        '--wheel-chance',
+        type=float,
+        default=0.1,
+        help='Chance (0-1) of an automatic Wheel of Morality spin at each set change; 0 disables (default: 0.1)'
+    )
+    parser.add_argument(
+        '--wheel-chant',
+        default=None,
+        help='Text shown while the Wheel of Morality spins (default: built-in line)'
+    )
+
     args = parser.parse_args()
-    
+    if not 0 <= args.wheel_chance <= 1:
+        parser.error('--wheel-chance must be between 0 and 1')
+
     # Create bot instance
     auto_announce = not args.no_auto_announce and args.channel_id is not None
     bot = SolsticeMusicBot(
         dj_name=args.dj_name,
         announcement_channel_id=args.channel_id,
         auto_announce=auto_announce,
-        poll_interval=args.interval
+        poll_interval=args.interval,
+        wheel_chance=args.wheel_chance,
+        wheel_chant=args.wheel_chant
     )
     
     # Add commands to bot
@@ -805,6 +1138,10 @@ def main():
     bot.add_command(show_leaderboard)
     # levels commands
     bot.add_command(flag_levels)
+    # Wheel of Morality commands
+    bot.add_command(wheel_command)
+    bot.add_command(add_moral)
+    bot.add_command(remove_moral)
 
     # Update track monitor interval if specified
     if auto_announce:

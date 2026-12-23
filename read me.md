@@ -19,6 +19,16 @@ There are a number of commands that authorized Discord users can use. Options:
   !help       		Shows this message
   !solstice   		Solstice greeting
 
+==Countdown to the start of the stream==
+  !countdown		Show the time left until the stream starts, plus the start in each reader's local time
+  !setcountdown <YYYY-MM-DD> <HH:MM> <time zone>
+              		Set the start (Salonniere only). 24-hour time. Example:
+              		!setcountdown 2027-12-21 18:00 America/New_York
+
+  Time zones are tz database names such as America/New_York, Europe/London, or UTC. Daylight
+  saving is handled for you. The start is saved in countdown.json, so it survives restarts.
+  Requires Python 3.9 or newer.
+
 ==Commands for finding out about the current track==
   !host       		Get the current host name
   !nowplaying, !np 	Get information about the currently playing track

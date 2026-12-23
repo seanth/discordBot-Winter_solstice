@@ -8,7 +8,7 @@ import subprocess
 import asyncio
 import json
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional, Dict
 import argparse
 import csv
@@ -16,6 +16,7 @@ import random
 import re
 import traceback
 from pathlib import Path
+from zoneinfo import ZoneInfo, available_timezones
 
 
 try:
@@ -354,6 +355,77 @@ class MoralWheel:
         return f"There is no moral #{number}."
 
 
+class StreamCountdown:
+    """
+    Start time of the Solstice audio stream, stored in countdown.json, e.g.
+    {"start": "2027-12-21 18:00", "timezone": "America/New_York"}
+
+    The file is read on every use, so hand edits are picked up without a restart.
+    """
+
+    def __init__(self, json_file='countdown.json'):
+        self.json_file = Path(json_file)
+
+    @staticmethod
+    def parse(start: str, zone: str) -> tuple:
+        """
+        Convert a local start time and time zone name to (UTC datetime, zone name).
+        Raises ValueError with a user-facing reason.
+        """
+        try:
+            local = datetime.strptime(start, '%Y-%m-%d %H:%M')
+        except ValueError:
+            raise ValueError("I couldn't read that date and time. Use `YYYY-MM-DD HH:MM` "
+                             "in 24-hour time, e.g. `2027-12-21 18:00`.") from None
+
+        zones = {name.casefold(): name for name in available_timezones()}
+        zone_name = zones.get(zone.strip().casefold())
+        if zone_name is None:
+            raise ValueError("I don't know that time zone. Use a name like `America/New_York`, "
+                             "`America/Los_Angeles`, `Europe/London`, or `UTC`. Full list: "
+                             "<https://en.wikipedia.org/wiki/List_of_tz_database_time_zones>")
+
+        tz = ZoneInfo(zone_name)
+        try:
+            start_utc = local.replace(tzinfo=tz).astimezone(timezone.utc)
+            exists = start_utc.astimezone(tz).replace(tzinfo=None) == local
+        except OverflowError:
+            raise ValueError("That year is out of range.") from None
+        if not exists:
+            raise ValueError("That time is skipped by a daylight saving change in that time zone.")
+        return start_utc, zone_name
+
+    def set(self, start: str, zone: str) -> datetime:
+        """Save a new start time and return it in UTC. Raises ValueError with a user-facing reason."""
+        start_utc, zone_name = self.parse(start, zone)
+        if start_utc <= datetime.now(timezone.utc):
+            raise ValueError("That time has already passed.")
+        self.json_file.write_text(
+            json.dumps({'start': start, 'timezone': zone_name}, indent=2) + '\n', encoding='utf-8')
+        return start_utc
+
+    def get(self) -> Optional[datetime]:
+        """Return the start time in UTC, or None if it isn't set. Raises ValueError if the file is bad."""
+        if not self.json_file.exists():
+            return None
+        try:
+            data = json.loads(self.json_file.read_text(encoding='utf-8-sig'))
+            start, zone = str(data['start']), str(data['timezone'])
+        except (ValueError, KeyError, TypeError):
+            raise ValueError(f"{self.json_file} is damaged. Set the start again with `!setcountdown`.") from None
+        return self.parse(start, zone)[0]
+
+    @staticmethod
+    def format_remaining(seconds: int) -> str:
+        """Format seconds as e.g. '2 days, 3 hours, 1 minute, 5 seconds', leaving out zeros"""
+        parts = []
+        for unit, size in (('day', 86400), ('hour', 3600), ('minute', 60), ('second', 1)):
+            count, seconds = divmod(seconds, size)
+            if count:
+                parts.append(f"{count} {unit}{'' if count == 1 else 's'}")
+        return ', '.join(parts)
+
+
 class Scoreboard:
     def __init__(self):
         self.cthulhu = 0
@@ -517,6 +589,8 @@ class SolsticeMusicBot(commands.Bot):
         print("  !nowplaying (or !np) - Get current track info")
         print("  !host - Get current host name")
         print("  !solstice - Show welcome message")
+        print("  !countdown - Show the time left until the stream starts")
+        print("  !setcountdown <YYYY-MM-DD> <HH:MM> <time zone> - Set the stream start (admin only)")
         print("  !score - Show the scoreboard")
         print("  !cthulhu - Give Cthulhu a point (admin only)")
         print("  !hometeam - Give the hometeam a point (admin only)")
@@ -664,6 +738,9 @@ levels = LevelFlags()
 
 ### Wheel of Morality
 wheel = MoralWheel()
+
+### Countdown to the start of the stream
+countdown = StreamCountdown()
 
 ADMIN_ROLE = 'Salonniere'
 DEFAULT_WHEEL_CHANT = "🎡 Wheel of Morality, turn-turn-turn, tell us the lesson that we should learn..."
@@ -993,6 +1070,52 @@ async def keep_fires_lit(ctx):
     )
     await ctx.send(embed=embed)
 
+###Countdown commands
+@commands.command(name='countdown')
+async def show_countdown(ctx):
+    """Show the time left until the Solstice stream starts"""
+    try:
+        start = countdown.get()
+    except ValueError as reason:
+        await ctx.send(str(reason))
+        return
+    if start is None:
+        await ctx.send("The stream start time hasn't been set yet.")
+        return
+
+    remaining = int((start - datetime.now(timezone.utc)).total_seconds())
+    # Discord shows <t:...> timestamps in each reader's own time zone
+    stamp = int(start.timestamp())
+    if remaining > 0:
+        embed = discord.Embed(
+            title="⏳ Countdown to the Solstice Stream",
+            description=f"**{countdown.format_remaining(remaining)}**",
+            color=0x35c9ff
+        )
+        embed.add_field(name="Starts (your local time)", value=f"<t:{stamp}:F>", inline=False)
+    else:
+        embed = discord.Embed(
+            title="🔥 The Solstice stream has started",
+            description=f"Started <t:{stamp}:R>",
+            color=0xFF6B35
+        )
+    await ctx.send(embed=embed)
+
+
+@commands.command(name='setcountdown', usage='<YYYY-MM-DD> <HH:MM> <time zone>')
+@commands.guild_only()
+@commands.has_role(ADMIN_ROLE)
+async def set_countdown(ctx, date: str, time: str, *, zone: str):
+    """Set the stream start, e.g. !setcountdown 2027-12-21 18:00 America/New_York (admin only)"""
+    try:
+        start = countdown.set(f"{date} {time}", zone)
+    except ValueError as reason:
+        await ctx.send(str(reason))
+        return
+    await ctx.send(f"⏳ Countdown set. The stream starts <t:{int(start.timestamp())}:F> (your local time).")
+    print(f"⏳ Countdown set to {date} {time} {zone} by {ctx.author}")
+
+
 ###Scoreboard commands
 # Admin-only commands using role check
 @commands.command(name='cthulhu', aliases=['cthulu'])
@@ -1134,6 +1257,9 @@ def main():
     bot.add_command(now_playing)
     bot.add_command(current_dj)
     bot.add_command(keep_fires_lit)
+    # countdown commands
+    bot.add_command(show_countdown)
+    bot.add_command(set_countdown)
     # scoreboard commands
     bot.add_command(add_cthulhu_point)
     bot.add_command(add_home_team_point)

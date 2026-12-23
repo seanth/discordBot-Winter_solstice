@@ -26,6 +26,11 @@ except ImportError:
     print("Please install it with: pip install discord.py --break-system-packages")
     sys.exit(1)
 
+def text_or_unknown(text: str) -> str:
+    """Stand-in for blank track metadata; Discord embed fields need a non-empty value"""
+    return text if text.strip() else "Unknown"
+
+
 class TrackVoting:
     def __init__(self, csv_file='track_votes.csv'):
         self.csv_file = csv_file
@@ -109,8 +114,10 @@ class TrackVoting:
             for track_name, album, score in track_list:
                 writer.writerow([track_name, album, score])
     
-    def get_current_votes(self) -> int:
-        """Get vote count for current track"""
+    def get_current_votes(self, track_info: dict) -> int:
+        """Get this session's vote count for a track (0 if the stored votes are for another track)"""
+        if self.current_track_info != (track_info['name'], track_info['album']):
+            return 0
         return len(self.current_track_votes)
     
     def get_track_total_score(self, track_info: dict) -> int:
@@ -511,17 +518,17 @@ class SolsticeMusicBot(commands.Bot):
         print("  !host - Get current host name")
         print("  !solstice - Show welcome message")
         print("  !score - Show the scoreboard")
-        print("  !cthulu - Give Cthulu a point(admin only)")
+        print("  !cthulhu - Give Cthulhu a point (admin only)")
         print("  !hometeam - Give the hometeam a point (admin only)")
-        print("  !resetscore - Resets the scoreboard")
-        print("  !likes - See likes for currently playing track")
+        print("  !resetscore - Reset the scoreboard (admin only)")
+        print("  !like (or !+) - Like the currently playing track")
+        print("  !total+ (or !t+, !tl) - See likes for currently playing track")
         print("  !board - See top 10 most liked tracks")
-        print("  !leaderboard 5 - See top 5 most liked tracks")
+        print("  !board 5 - See top 5 most liked tracks")
         print("  !levels (or !quiet) - Flag the current track as too quiet")
         print("  !wheel (or !spin, !morality) - Spin the Wheel of Morality")
         print("  !addmoral <text> - Add a moral to the wheel")
         print("  !rmmoral <number> - Remove a moral (admin only)")
-        print("  !resetscore - Resets the scoreboard")
         print("  !help - Show all commands")
         print("\nPress Ctrl+C to stop")
         print("=" * 60)
@@ -596,8 +603,8 @@ class SolsticeMusicBot(commands.Bot):
             #timestamp=datetime.utcnow()
         )
         
-        embed.add_field(name="Artist", value=track_info['artist'], inline=True)
-        embed.add_field(name="Album", value=track_info['album'], inline=True)
+        embed.add_field(name="Artist", value=text_or_unknown(track_info['artist']), inline=True)
+        embed.add_field(name="Album", value=text_or_unknown(track_info['album']), inline=True)
         
         # Add duration if available
         if 'duration' in track_info:
@@ -834,7 +841,7 @@ async def like_track(ctx):
     # Add vote
     #voting.add_vote(ctx.author.id, ctx.author.name, track_info)
     voting.add_vote(ctx.author.id, track_info)
-    vote_count = voting.get_current_votes()
+    vote_count = voting.get_current_votes(track_info)
     
     embed = discord.Embed(
         title="+++Set Liked+++",
@@ -859,7 +866,7 @@ async def show_current_likes(ctx):
         await ctx.send(embed=embed)
         return
     
-    current_votes = voting.get_current_votes()
+    current_votes = voting.get_current_votes(track_info)
     total_score = voting.get_track_total_score(track_info)
     
     embed = discord.Embed(
@@ -897,7 +904,7 @@ async def show_leaderboard(ctx, limit: int = 10):
     # Build the leaderboard
     leaderboard_text = ""
     for i, ((track_name, album), score) in enumerate(top_tracks, 1):
-        leaderboard_text += f"{i}. **{track_name}**  —  _{album}_ — {score} ❤️\n\n"
+        leaderboard_text += f"{i}. **{track_name}**  —  _{text_or_unknown(album)}_ — {score} ❤️\n\n"
     
     embed = discord.Embed(
         title=f"Top {len(top_tracks)} Liked Sets",
@@ -929,8 +936,8 @@ async def now_playing(ctx):
         #timestamp=datetime.utcnow()
     )
     
-    embed.add_field(name="Artist", value=track_info['artist'], inline=True)
-    embed.add_field(name="Album", value=track_info['album'], inline=True)
+    embed.add_field(name="Artist", value=text_or_unknown(track_info['artist']), inline=True)
+    embed.add_field(name="Album", value=text_or_unknown(track_info['album']), inline=True)
     
     # Add duration info
     if 'duration' in track_info:

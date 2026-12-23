@@ -372,11 +372,13 @@ class StreamCountdown:
         Convert a local start time and time zone name to (UTC datetime, zone name).
         Raises ValueError with a user-facing reason.
         """
+        # Seconds are optional
+        time_format = '%H:%M:%S' if start.count(':') == 2 else '%H:%M'
         try:
-            local = datetime.strptime(start, '%Y-%m-%d %H:%M')
+            local = datetime.strptime(start, f'%Y-%m-%d {time_format}')
         except ValueError:
-            raise ValueError("I couldn't read that date and time. Use `YYYY-MM-DD HH:MM` "
-                             "in 24-hour time, e.g. `2027-12-21 18:00`.") from None
+            raise ValueError("I couldn't read that date and time. Use `YYYY-MM-DD HH:MM` or "
+                             "`YYYY-MM-DD HH:MM:SS` in 24-hour time, e.g. `2027-12-21 18:00:30`.") from None
 
         zones = {name.casefold(): name for name in available_timezones()}
         zone_name = zones.get(zone.strip().casefold())
@@ -396,10 +398,11 @@ class StreamCountdown:
         return start_utc, zone_name
 
     def set(self, start: str, zone: str) -> datetime:
-        """Save a new start time and return it in UTC. Raises ValueError with a user-facing reason."""
+        """
+        Save a new start time and return it in UTC. Past times are allowed.
+        Raises ValueError with a user-facing reason.
+        """
         start_utc, zone_name = self.parse(start, zone)
-        if start_utc <= datetime.now(timezone.utc):
-            raise ValueError("That time has already passed.")
         self.json_file.write_text(
             json.dumps({'start': start, 'timezone': zone_name}, indent=2) + '\n', encoding='utf-8')
         return start_utc
@@ -590,7 +593,7 @@ class SolsticeMusicBot(commands.Bot):
         print("  !host - Get current host name")
         print("  !solstice - Show welcome message")
         print("  !countdown - Show the time left until the stream starts")
-        print("  !setcountdown <YYYY-MM-DD> <HH:MM> <time zone> - Set the stream start (admin only)")
+        print("  !setcountdown <YYYY-MM-DD> <HH:MM[:SS]> <time zone> - Set the stream start (admin only)")
         print("  !score - Show the scoreboard")
         print("  !cthulhu - Give Cthulhu a point (admin only)")
         print("  !hometeam - Give the hometeam a point (admin only)")
@@ -1102,7 +1105,7 @@ async def show_countdown(ctx):
     await ctx.send(embed=embed)
 
 
-@commands.command(name='setcountdown', usage='<YYYY-MM-DD> <HH:MM> <time zone>')
+@commands.command(name='setcountdown', usage='<YYYY-MM-DD> <HH:MM[:SS]> <time zone>')
 @commands.guild_only()
 @commands.has_role(ADMIN_ROLE)
 async def set_countdown(ctx, date: str, time: str, *, zone: str):
@@ -1112,7 +1115,9 @@ async def set_countdown(ctx, date: str, time: str, *, zone: str):
     except ValueError as reason:
         await ctx.send(str(reason))
         return
-    await ctx.send(f"⏳ Countdown set. The stream starts <t:{int(start.timestamp())}:F> (your local time).")
+    # Discord's timestamp leaves out seconds, so repeat the time as entered
+    await ctx.send(f"⏳ Stream start set to {date} {time} {zone}: "
+                   f"<t:{int(start.timestamp())}:F> in your local time.")
     print(f"⏳ Countdown set to {date} {time} {zone} by {ctx.author}")
 
 
